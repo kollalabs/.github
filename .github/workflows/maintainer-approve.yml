@@ -1,0 +1,65 @@
+name: Maintainer approval
+
+# Required across the org by ruleset "main". Gives pull requests authored by a
+# member of the maintainers team an approving review from the kolla-approver
+# app, so they merge with no human approval; everyone else's PR is left alone
+# and still needs one. Runs from the base branch (pull_request_target) and never
+# checks out the PR, so a PR cannot edit its own approver.
+
+on:
+  pull_request_target:
+    types: [opened, reopened, synchronize, ready_for_review]
+
+permissions: {}
+
+concurrency:
+  group: maintainer-approve-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  approve:
+    name: Approve maintainer PRs
+    runs-on: ubuntu-latest
+    steps:
+      - name: Mint approver token
+        id: app
+        uses: actions/create-github-app-token@v2
+        with:
+          app-id: ${{ vars.APPROVER_APP_ID }}
+          private-key: ${{ secrets.APPROVER_APP_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+
+      - name: Approve when the author is a maintainer
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+          ORG: ${{ github.repository_owner }}
+          TEAM: maintainers
+          REPO: ${{ github.repository }}
+          PR: ${{ github.event.pull_request.number }}
+          AUTHOR: ${{ github.event.pull_request.user.login }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+
+          # Bots and outside contributors are never team members; this returns
+          # 404 for them and "state: active" for a maintainer.
+          state=$(gh api "orgs/$ORG/teams/$TEAM/memberships/$AUTHOR" -q .state 2>/dev/null || true)
+          if [ "$state" != "active" ]; then
+            echo "$AUTHOR is not on $ORG/$TEAM; leaving the review requirement in place"
+            exit 0
+          fi
+
+          # Idempotent: a push dismisses the old approval and re-runs this job,
+          # but a re-run on the same head must not stack approvals.
+          existing=$(gh api "repos/$REPO/pulls/$PR/reviews" --paginate \
+            -q "[.[] | select(.state==\"APPROVED\" and .commit_id==\"$HEAD_SHA\" and (.user.login|endswith(\"[bot]\")))] | length")
+          if [ "$existing" != "0" ]; then
+            echo "head $HEAD_SHA already carries an approval; nothing to do"
+            exit 0
+          fi
+
+          gh api -X POST "repos/$REPO/pulls/$PR/reviews" \
+            -f event=APPROVE \
+            -f commit_id="$HEAD_SHA" \
+            -f body="Approved automatically: $AUTHOR is a member of $ORG/$TEAM." > /dev/null
+          echo "approved $REPO#$PR at $HEAD_SHA for $AUTHOR"
