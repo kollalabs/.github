@@ -2,35 +2,90 @@ name: Go
 
 on:
   push:
-    branches: [ $default-branch ]
+    branches: [$default-branch]
   pull_request:
-    branches: [ $default-branch ]
+    branches: [$default-branch]
+
+permissions: {}
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  # A superseded PR push is worth cancelling. A default-branch run is not: it
+  # refreshes the shared build cache, and a cancelled job never saves it.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-
   build:
+    name: Go build, test, vet
     runs-on: ubuntu-latest
-    env:
-      GOPRIVATE: github.com/kollalabs
-
+    permissions:
+      contents: read
+      # setup-go/save deletes the caches it supersedes
+      actions: write
     steps:
-    - uses: actions/checkout@v3
+      - uses: actions/checkout@v7
+        with:
+          # This job runs pull request code and holds actions: write. Not
+          # persisting the token keeps it out of .git/config, where that code
+          # could read it. Private modules use go-private-modules' own token.
+          persist-credentials: false
 
-    - name: Set up Go
-      uses: actions/setup-go@v3
-      with:
-        go-version: 1.19
-        cache: true
+      # Go from go.mod, with a build cache refreshed on every default-branch
+      # push. See https://github.com/kollalabs/actions#setup-go.
+      - name: Set up Go
+        uses: kollalabs/actions/setup-go@v1
 
-    - name: Grant private modules access
-      run: |
-        git config --global url."https://${{ secrets.ACCESS_TOKEN }}:x-oauth-basic@github.com/kollalabs".insteadOf "https://github.com/kollalabs"
+      # A read-only GitHub App token for just the listed repositories, revoked
+      # when the job ends. Never a personal access token. List only the
+      # private kollalabs modules go.mod needs; delete this step if none.
+      - name: Private Go modules
+        uses: kollalabs/actions/go-private-modules@v1
+        with:
+          client-id: ${{ vars.CI_MODULES_APP_ID }}
+          private-key: ${{ secrets.CI_MODULES_APP_PRIVATE_KEY }}
+          repositories: marketplace-api
 
-    - name: Build
-      run: go build -v ./...
+      - name: Build
+        run: go build -v ./...
 
-    - name: Test
-      run: go test -v ./...
-      
-    - name: Vet
-      run: go vet ./...
+      - name: Test
+        run: go test -race ./...
+
+      - name: Vet
+        run: go vet ./...
+
+      - name: Gofmt
+        run: |
+          # gofmt -l exits 0 whether or not it lists anything, so test its output.
+          unformatted=$(gofmt -l .)
+          if [ -n "${unformatted}" ]; then
+            echo "The following files are not gofmt'd:"
+            echo "${unformatted}"
+            echo
+            echo "Fix with: gofmt -w ${unformatted}"
+            exit 1
+          fi
+
+      - name: Fix
+        run: |
+          # go fix -diff exits 1 both when it has fixes to suggest and when it
+          # fails to run at all, so treat "non-zero with no diff" as an error
+          # rather than silently passing.
+          stderr=$(mktemp)
+          status=0
+          fixes=$(go fix -diff ./... 2>"$stderr") || status=$?
+          if [ "$status" -ne 0 ] && [ -z "$fixes" ]; then
+            echo 'go fix failed to run:'
+            cat "$stderr"
+            exit 1
+          fi
+          if [ -n "$fixes" ]; then
+            echo 'go fix check failed, run `go fix ./...` and commit the result:'
+            echo "$fixes"
+            exit 1
+          fi
+
+      # Only on the default branch, only if this job compiled something, and
+      # also after a failed step: what was compiled is still worth keeping.
+      - uses: kollalabs/actions/setup-go/save@v1
+        if: ${{ !cancelled() }}
