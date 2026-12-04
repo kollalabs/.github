@@ -1,6 +1,6 @@
 {
     "name": "Kolla Organization Workflow",
-    "description": "Kolla Organization Go checks workflow template.",
+    "description": "Go build, test, vet, gofmt and go fix, with private kollalabs modules through the kolla-ci-modules GitHub App (no personal access token).",
     "iconName": "example-icon",
     "categories": [
         "Go"
