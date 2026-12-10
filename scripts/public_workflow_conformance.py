@@ -1,6 +1,8 @@
 """Check changes to public GitHub Actions workflows and composite actions."""
 
 import collections
+from getopt import GetoptError, getopt
+from itertools import dropwhile
 import os
 from pathlib import PurePosixPath
 import re
@@ -25,12 +27,7 @@ PERSONAL_TOKEN = re.compile(
     r"GH_TOKEN|(?:\w+_)+(?:GITHUB|GH)_TOKEN)\b",
     re.IGNORECASE,
 )
-SHELL_VARIABLE = r"\$(?:\{\{[^}\r\n]*\}\}|\{[^}\r\n]*\}|\w+)"
 GIT_CREDENTIALS = (
-    re.compile(
-        rf"""https://[^/\s@"';&|$]*{SHELL_VARIABLE}(?:[^/\s@"';&|$]|{SHELL_VARIABLE})*@github\.com(?![\w.-])""",
-        re.IGNORECASE,
-    ),
     re.compile(r"\bmachine\s+github\.com(?![\w.-])", re.IGNORECASE),
     re.compile(r"\bextraheader[^\r\n;&|]*?\bauthorization\b", re.IGNORECASE),
 )
@@ -39,7 +36,17 @@ ONE_COMMAND_HEADER = re.compile(
     re.IGNORECASE,
 )
 BASH = Parser(Language(tree_sitter_bash.language()))
-ACTIONS_EXPRESSION = re.compile(rb"\$\{\{[^\r\n]*?\}\}")
+ACTIONS_EXPRESSION = re.compile(rb"\$\{\{(?:(?!\$\{\{|\}\})[^\r\n])*\}\}")
+URL_START = re.compile(rb"https://", re.IGNORECASE)
+GITHUB_HOST = re.compile(rb"@github\.com(?![\w.-])", re.IGNORECASE)
+AUTHORITY_END = frozenset(b"/@?# \t\r\n\"'\\<>();&|\x60")
+ASSIGNMENT = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
+COMMAND_WRAPPERS = {
+    "command": ("p", ()),
+    "env": ("iu:C:", ("ignore-environment", "unset=", "chdir=")),
+    "sudo": ("bEHknu:g:", ("background", "preserve-env", "set-home", "non-interactive",
+                            "user=", "group=")),
+}
 
 
 def mapping(node):
@@ -80,6 +87,27 @@ def scalar_value_nodes(document):
             yield node
 
 
+def command_arguments(node):
+    """Get the executable and arguments after supported execution wrappers."""
+    name = node.child_by_field_name("name")
+    if name is None:
+        return "", []
+    words = [name, *node.children_by_field_name("argument")]
+    args = [word.text.decode("utf-8").strip("'\"") for word in words]
+    while args:
+        executable = PurePosixPath(args[0]).name
+        if executable not in COMMAND_WRAPPERS:
+            return executable, args[1:]
+        short, long = COMMAND_WRAPPERS[executable]
+        try:
+            _, args = getopt(args[1:], short, long)
+        except GetoptError:
+            return "", []
+        if executable in {"env", "sudo"}:
+            args = list(dropwhile(ASSIGNMENT.match, args))
+    return "", []
+
+
 def shell_findings(script):
     """Read Bash syntax without running it. Keep heredoc and quoted text."""
     source = script.encode("utf-8")
@@ -87,6 +115,7 @@ def shell_findings(script):
     # parsing while retaining byte offsets into the original script.
     masked = ACTIONS_EXPRESSION.sub(lambda match: b"x" * len(match[0]), source)
     commands = bytearray(source)
+    substitutions = {}
     gcp_key_count = 0
     pending = [BASH.parse(masked).root_node]
     while pending:
@@ -94,14 +123,36 @@ def shell_findings(script):
         if node.type == "comment":
             start, end = node.byte_range
             commands[start:end] = b" " * (end - start)
+        if node.type in {"command_substitution", "expansion"}:
+            substitutions[node.start_byte] = node.end_byte
         if node.type == "command":
-            name = node.child_by_field_name("name")
-            if name is not None and name.text.strip(b"'\"").rsplit(b"/", 1)[-1] == b"gcloud":
-                arguments = node.children_by_field_name("argument")
-                flags = [arg.text.strip(b"'\"").partition(b"=")[0] for arg in arguments]
-                gcp_key_count += b"--key-file" in flags
+            executable, args = command_arguments(node)
+            if executable == "gcloud":
+                gcp_key_count += any(arg.partition("=")[0] == "--key-file" for arg in args)
         pending.extend(node.named_children)
-    return commands.decode("utf-8"), gcp_key_count
+    return commands.decode("utf-8"), substitutions, gcp_key_count
+
+
+def credential_url_count(text, substitutions):
+    """Scan each URL's authority once, jumping over parsed expansions."""
+    source = text.encode("utf-8")
+    spans = substitutions | {match.start(): match.end() for match in ACTIONS_EXPRESSION.finditer(source)}
+    count = 0
+    for match in URL_START.finditer(source):
+        offset = match.end()
+        has_expansion = False
+        while offset < len(source):
+            if offset in spans:
+                offset = spans[offset]
+                has_expansion = True
+                continue
+            char = source[offset]
+            if char in AUTHORITY_END:
+                break
+            has_expansion |= char == ord("$")
+            offset += 1
+        count += has_expansion and GITHUB_HOST.match(source, offset) is not None
+    return count
 
 
 def findings(source):
@@ -120,8 +171,8 @@ def findings(source):
             rules["gcp-key"].append(inputs["credentials_json"].start_mark.line + 1)
         run = entry.get("run")
         if isinstance(run, ScalarNode):
-            commands, gcp_keys = shell_findings(run.value)
-            shell_text[id(run)] = commands
+            commands, substitutions, gcp_keys = shell_findings(run.value)
+            shell_text[id(run)] = commands, substitutions
             rules["gcp-key"].extend([run.start_mark.line + 1] * gcp_keys)
 
     # Parsed values omit YAML comments and preserve quoted text, expressions,
@@ -130,7 +181,9 @@ def findings(source):
         number = node.start_mark.line + 1
         # GitHub evaluates expressions even in shell comments.
         rules["personal-token"].extend(number for _ in PERSONAL_TOKEN.finditer(node.value))
-        git_text = ONE_COMMAND_HEADER.sub("", shell_text.get(id(node), node.value))
+        git_text, substitutions = shell_text.get(id(node), (node.value, {}))
+        rules["git-credentials"].extend([number] * credential_url_count(git_text, substitutions))
+        git_text = ONE_COMMAND_HEADER.sub("", git_text)
         for pattern in GIT_CREDENTIALS:
             rules["git-credentials"].extend(number for _ in pattern.finditer(git_text))
     return {rule: lines for rule, lines in rules.items() if lines}

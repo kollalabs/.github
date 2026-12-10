@@ -93,6 +93,31 @@ class PublicWorkflowConformanceTest(unittest.TestCase):
             """)
         self.assertEqual(findings(source), {"gcp-key": [4, 4]})
 
+    def test_wrapped_gcloud_checks_the_executable_and_arguments(self):
+        source = dedent("""\
+            jobs:
+              build:
+                steps:
+                  - run: |
+                      sudo -u ci command -p gcloud auth activate-service-account --key-file=fixture.json
+                      env -u CLOUDSDK_CONFIG OPTION=example gcloud auth activate-service-account --key-file=fixture.json
+                      command -v gcloud
+                      sudo echo gcloud auth activate-service-account --key-file=fixture.json
+            """)
+        self.assertEqual(findings(source), {"gcp-key": [4, 4]})
+
+    def test_git_url_authority_preserves_shell_substitutions(self):
+        source = dedent("""\
+            jobs:
+              build:
+                steps:
+                  - run: |
+                      git ls-remote "https://user:$(printf '%s' "$TOKEN")@github.com/example/one"
+                      git ls-remote https://github.com/example/two
+                      git ls-remote "https://user:$TOKEN@github.com.example.net/example/three"
+            """)
+        self.assertEqual(findings(source), {"git-credentials": [4]})
+
     def test_shell_comments_keep_actions_expressions_and_heredoc_data(self):
         source = dedent("""\
             jobs:
