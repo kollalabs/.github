@@ -1,0 +1,43 @@
+name: Public workflow conformance
+
+# Target public repositories with an organization ruleset. Internal and
+# private repositories get the separate workflow selected by their ruleset.
+on:
+  pull_request:
+  merge_group:
+
+permissions:
+  contents: read
+
+jobs:
+  conformance:
+    name: Public workflows use public actions and scoped credentials
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Check out the revision under review
+        uses: actions/checkout@v7
+        with:
+          path: repository
+          fetch-depth: 2
+          persist-credentials: false
+
+      - name: Check out the policy at the workflow revision
+        uses: actions/checkout@v7
+        with:
+          repository: kollalabs/.github
+          ref: ${{ github.workflow_sha }}
+          path: policy
+          sparse-checkout: scripts
+          persist-credentials: false
+
+      - name: Set up the checker
+        run: |
+          python3 -m venv "$RUNNER_TEMP/public-conformance"
+          "$RUNNER_TEMP/public-conformance/bin/python" -m pip install --only-binary=:all: --no-deps \
+            -r policy/scripts/requirements.txt
+
+      - name: Check changed workflows and actions
+        working-directory: repository
+        run: |
+          "$RUNNER_TEMP/public-conformance/bin/python" -I ../policy/scripts/public_workflow_conformance.py
