@@ -23,9 +23,10 @@ do not block unrelated changes.
    with the system property `visibility:public`. Use **Require workflows to pass
    before merging** and select `public-workflow-conformance.yml` from this
    repository's default branch.
-2. Confirm the existing Workflow conformance ruleset targets private and
-   internal repositories. Use the visibility filter at the ruleset level so a
-   repository receives the appropriate check when its visibility changes.
+2. Create or update the private and internal repository ruleset. Select the
+   existing organization Workflow conformance workflow and target the default
+   branch using both visibility values. Repository visibility changes then
+   select the appropriate check automatically.
 3. Start the public ruleset in Evaluate mode and verify a public PR that uses
    `actions/setup-go@v7` runs the check, including on fork PRs. Once the check
    reports as expected, switch the public ruleset to Active.
