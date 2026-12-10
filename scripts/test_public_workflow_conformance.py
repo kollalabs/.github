@@ -56,6 +56,32 @@ class PublicWorkflowConformanceTest(unittest.TestCase):
             "personal-token": [9], "git-credentials": [9],
         })
 
+    def test_inline_yaml_comments_are_not_credentials(self):
+        source = dedent("""\
+            jobs:
+              build:
+                runs-on: ubuntu-latest # Avoid ${{ secrets.EXAMPLE_PAT }}
+                env:
+                  VALUE: 'prefix # ${{ secrets.ACTUAL_PAT }}'
+                steps:
+                  - run: |
+                      echo "prefix # ${{ secrets.SCRIPT_PAT }}"
+            """)
+        self.assertEqual(findings(source), {"personal-token": [5, 7]})
+
+    def test_folded_gcloud_command_is_checked(self):
+        source = dedent("""\
+            jobs:
+              build:
+                steps:
+                  - run: >-
+                      gcloud auth activate-service-account
+                      --key-file=fixture.json
+                  - run: |
+                      gcloud auth list
+            """)
+        self.assertEqual(findings(source), {"gcp-key": [4]})
+
     def test_ratchet_checks_a_real_git_diff(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
@@ -92,6 +118,14 @@ class PublicWorkflowConformanceTest(unittest.TestCase):
             self.assertEqual(result.returncode, 1)
             self.assertIn("internal-action", result.stdout)
             self.assertNotIn("checkout-credentials", result.stdout)
+
+            commit("jobs: [\n")
+            result = check()
+            self.assertEqual(result.returncode, 1)
+            self.assertIn("Could not parse", result.stdout)
+
+            commit("jobs: {}\n")
+            self.assertEqual(check().returncode, 0)
 
 
 if __name__ == "__main__":

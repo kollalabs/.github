@@ -32,7 +32,7 @@ ONE_COMMAND_HEADER = re.compile(
     r"\bgit\s+(?:-C\s+\S+\s+)*-c\s+['\"]?[^\s\"'=;&|]*\.extraheader\b",
     re.IGNORECASE,
 )
-GCP_KEY_CLI = re.compile(r"--key-file(?:[=\s]|$)", re.IGNORECASE)
+GCP_KEY_CLI = re.compile(r"\bgcloud[ \t]+[^\r\n]*?[ \t]--key-file(?:[=\s]|$)", re.IGNORECASE)
 
 
 def mapping(node):
@@ -56,10 +56,27 @@ def action_entries(root):
             yield from map(mapping, steps.value)
 
 
+def scalar_value_nodes(document):
+    """Yield scalar values once, including values referenced by YAML aliases."""
+    pending = [document]
+    seen = set()
+    while pending:
+        node = pending.pop()
+        if id(node) in seen:
+            continue
+        seen.add(id(node))
+        if isinstance(node, MappingNode):
+            pending.extend(value for _, value in reversed(node.value))
+        elif isinstance(node, SequenceNode):
+            pending.extend(reversed(node.value))
+        elif isinstance(node, ScalarNode):
+            yield node
+
+
 def findings(source):
     rules = collections.defaultdict(list)
-    root = mapping(yaml.compose(source, Loader=yaml.SafeLoader))
-    for entry in action_entries(root):
+    document = yaml.compose(source, Loader=yaml.SafeLoader)
+    for entry in action_entries(mapping(document)):
         ref = entry.get("uses")
         action = scalar(ref).partition("@")[0].lower()
         inputs = mapping(entry.get("with"))
@@ -69,17 +86,21 @@ def findings(source):
             rules["checkout-credentials"].append(ref.start_mark.line + 1)
         if action == "google-github-actions/auth" and "credentials_json" in inputs:
             rules["gcp-key"].append(inputs["credentials_json"].start_mark.line + 1)
+        run = entry.get("run")
+        commands = re.sub(r"\\\n[ \t]*", " ", scalar(run)).splitlines()
+        for command in commands:
+            if not command.lstrip().startswith("#") and GCP_KEY_CLI.search(command):
+                rules["gcp-key"].append(run.start_mark.line + 1)
 
-    # These credentials can occur in workflow expressions or embedded scripts.
-    for number, line in enumerate(source.splitlines(), 1):
-        if line.lstrip().startswith("#"):
-            continue
-        if PERSONAL_TOKEN.search(line):
-            rules["personal-token"].append(number)
-        if GIT_CREDENTIALS.search(ONE_COMMAND_HEADER.sub("", line)):
-            rules["git-credentials"].append(number)
-        if "gcloud" in line.lower() and GCP_KEY_CLI.search(line):
-            rules["gcp-key"].append(number)
+    # Parsed values omit YAML comments and preserve quoted text, expressions,
+    # and the result of folding block scalars. Annotate the scalar's source line.
+    for node in scalar_value_nodes(document):
+        number = node.start_mark.line + 1
+        for line in node.value.splitlines():
+            if PERSONAL_TOKEN.search(line):
+                rules["personal-token"].append(number)
+            if GIT_CREDENTIALS.search(ONE_COMMAND_HEADER.sub("", line)):
+                rules["git-credentials"].append(number)
     return rules
 
 
@@ -115,12 +136,17 @@ def main():
     failed = False
     for old, new in changed_files():
         try:
-            before = findings(git("show", f"HEAD^1:{old}")) if old else {}
             after = findings(git("show", f"HEAD:{new}"))
         except yaml.YAMLError:
             annotate(new, 1, "Could not parse the workflow or action YAML.")
             failed = True
             continue
+        try:
+            before = findings(git("show", f"HEAD^1:{old}")) if old else {}
+        except yaml.YAMLError:
+            # A repair can land, but malformed YAML provides no baseline for
+            # credential or internal-action findings in the repaired file.
+            before = {}
         for rule, lines in after.items():
             previous = len(before.get(rule, []))
             if len(lines) > previous:
