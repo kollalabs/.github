@@ -6,7 +6,9 @@ from pathlib import PurePosixPath
 import re
 import subprocess
 
+import tree_sitter_bash
 import yaml
+from tree_sitter import Language, Parser
 from yaml.nodes import MappingNode, ScalarNode, SequenceNode
 
 
@@ -23,16 +25,21 @@ PERSONAL_TOKEN = re.compile(
     r"GH_TOKEN|(?:\w+_)+(?:GITHUB|GH)_TOKEN)\b",
     re.IGNORECASE,
 )
-GIT_CREDENTIALS = re.compile(
-    r"""https://[^/@"']*\$[^/@"']*@github\.com(?![\w.-])|"""
-    r"\bmachine\s+github\.com(?:\s|$)|\bextraheader[^\r\n]*authorization",
-    re.IGNORECASE,
+SHELL_VARIABLE = r"\$(?:\{\{[^}\r\n]*\}\}|\{[^}\r\n]*\}|\w+)"
+GIT_CREDENTIALS = (
+    re.compile(
+        rf"""https://[^/\s@"';&|$]*{SHELL_VARIABLE}(?:[^/\s@"';&|$]|{SHELL_VARIABLE})*@github\.com(?![\w.-])""",
+        re.IGNORECASE,
+    ),
+    re.compile(r"\bmachine\s+github\.com(?![\w.-])", re.IGNORECASE),
+    re.compile(r"\bextraheader[^\r\n;&|]*?\bauthorization\b", re.IGNORECASE),
 )
 ONE_COMMAND_HEADER = re.compile(
     r"\bgit\s+(?:-C\s+\S+\s+)*-c\s+['\"]?[^\s\"'=;&|]*\.extraheader\b",
     re.IGNORECASE,
 )
-GCP_KEY_CLI = re.compile(r"\bgcloud[ \t]+[^\r\n]*?[ \t]--key-file(?:[=\s]|$)", re.IGNORECASE)
+BASH = Parser(Language(tree_sitter_bash.language()))
+ACTIONS_EXPRESSION = re.compile(rb"\$\{\{[^\r\n]*?\}\}")
 
 
 def mapping(node):
@@ -73,9 +80,34 @@ def scalar_value_nodes(document):
             yield node
 
 
+def shell_findings(script):
+    """Read Bash syntax without running it. Keep heredoc and quoted text."""
+    source = script.encode("utf-8")
+    # Expressions are expanded before the shell sees them. Mask them for
+    # parsing while retaining byte offsets into the original script.
+    masked = ACTIONS_EXPRESSION.sub(lambda match: b"x" * len(match[0]), source)
+    commands = bytearray(source)
+    gcp_key_count = 0
+    pending = [BASH.parse(masked).root_node]
+    while pending:
+        node = pending.pop()
+        if node.type == "comment":
+            start, end = node.byte_range
+            commands[start:end] = b" " * (end - start)
+        if node.type == "command":
+            name = node.child_by_field_name("name")
+            if name is not None and name.text.strip(b"'\"").rsplit(b"/", 1)[-1] == b"gcloud":
+                arguments = node.children_by_field_name("argument")
+                flags = [arg.text.strip(b"'\"").partition(b"=")[0] for arg in arguments]
+                gcp_key_count += b"--key-file" in flags
+        pending.extend(node.named_children)
+    return commands.decode("utf-8"), gcp_key_count
+
+
 def findings(source):
     rules = collections.defaultdict(list)
     document = yaml.compose(source, Loader=yaml.SafeLoader)
+    shell_text = {}
     for entry in action_entries(mapping(document)):
         ref = entry.get("uses")
         action = scalar(ref).partition("@")[0].lower()
@@ -87,21 +119,21 @@ def findings(source):
         if action == "google-github-actions/auth" and "credentials_json" in inputs:
             rules["gcp-key"].append(inputs["credentials_json"].start_mark.line + 1)
         run = entry.get("run")
-        commands = re.sub(r"\\\n[ \t]*", " ", scalar(run)).splitlines()
-        for command in commands:
-            if not command.lstrip().startswith("#") and GCP_KEY_CLI.search(command):
-                rules["gcp-key"].append(run.start_mark.line + 1)
+        if isinstance(run, ScalarNode):
+            commands, gcp_keys = shell_findings(run.value)
+            shell_text[id(run)] = commands
+            rules["gcp-key"].extend([run.start_mark.line + 1] * gcp_keys)
 
     # Parsed values omit YAML comments and preserve quoted text, expressions,
     # and the result of folding block scalars. Annotate the scalar's source line.
     for node in scalar_value_nodes(document):
         number = node.start_mark.line + 1
-        for line in node.value.splitlines():
-            if PERSONAL_TOKEN.search(line):
-                rules["personal-token"].append(number)
-            if GIT_CREDENTIALS.search(ONE_COMMAND_HEADER.sub("", line)):
-                rules["git-credentials"].append(number)
-    return rules
+        # GitHub evaluates expressions even in shell comments.
+        rules["personal-token"].extend(number for _ in PERSONAL_TOKEN.finditer(node.value))
+        git_text = ONE_COMMAND_HEADER.sub("", shell_text.get(id(node), node.value))
+        for pattern in GIT_CREDENTIALS:
+            rules["git-credentials"].extend(number for _ in pattern.finditer(git_text))
+    return {rule: lines for rule, lines in rules.items() if lines}
 
 
 def in_scope(name):

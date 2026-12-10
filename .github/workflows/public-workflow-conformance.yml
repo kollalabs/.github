@@ -34,7 +34,8 @@ jobs:
       - name: Set up the checker
         run: |
           python3 -m venv "$RUNNER_TEMP/public-conformance"
-          "$RUNNER_TEMP/public-conformance/bin/python" -m pip install --only-binary=:all: --no-deps PyYAML==6.0.3
+          "$RUNNER_TEMP/public-conformance/bin/python" -m pip install --only-binary=:all: --no-deps \
+            -r policy/scripts/requirements.txt
 
       - name: Check changed workflows and actions
         working-directory: repository

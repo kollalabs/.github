@@ -33,5 +33,5 @@ do not block unrelated changes.
 
 See [GitHub's workflow ruleset requirements](https://docs.github.com/en/enterprise-cloud@latest/repositories/configuring-branches-and-merges-in-your-repository/managing-rulesets/available-rules-for-rulesets).
 
-Run the public checker's tests with `python3 -m unittest discover -s scripts`
-after installing `PyYAML==6.0.3`.
+With Python 3.10 or later, run `python3 -m pip install -r scripts/requirements.txt`
+in a virtual environment, then `python3 -m unittest discover -s scripts`.

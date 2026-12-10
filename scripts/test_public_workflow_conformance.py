@@ -82,6 +82,42 @@ class PublicWorkflowConformanceTest(unittest.TestCase):
             """)
         self.assertEqual(findings(source), {"gcp-key": [4]})
 
+    def test_quoted_key_flags_are_checked(self):
+        source = dedent("""\
+            jobs:
+              build:
+                steps:
+                  - run: |
+                      gcloud auth activate-service-account "--key-file=fixture.json"
+                      gcloud auth activate-service-account --key-file='fixture.json'
+            """)
+        self.assertEqual(findings(source), {"gcp-key": [4, 4]})
+
+    def test_shell_comments_keep_actions_expressions_and_heredoc_data(self):
+        source = dedent("""\
+            jobs:
+              build:
+                steps:
+                  - run: |
+                      # Avoid writing an extraheader with Authorization
+                      # Actions still expands ${{ secrets.ACTUAL_PAT }}
+                      cat <<'CONFIG'
+                      machine github.com
+                      CONFIG
+            """)
+        self.assertEqual(findings(source), {"personal-token": [4], "git-credentials": [4]})
+
+    def test_folded_script_counts_each_credential_use(self):
+        source = dedent("""\
+            jobs:
+              build:
+                steps:
+                  - run: >-
+                      git ls-remote https://user:${{ secrets.FIRST_PAT }}@github.com/example/first &&
+                      git ls-remote https://user:${{ secrets.SECOND_PAT }}@github.com/example/second
+            """)
+        self.assertEqual(findings(source), {"personal-token": [4, 4], "git-credentials": [4, 4]})
+
     def test_ratchet_checks_a_real_git_diff(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
